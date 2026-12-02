@@ -3,8 +3,8 @@
 'use strict';
 
 const CFG = window.APP_CONFIG || {};
-const APP_VERSION = '1.4.0';
-const MIN_SERVER = '1.4.0';
+const APP_VERSION = '1.5.0';
+const MIN_SERVER = '1.5.0';
 
 /* ============================ Utilidades ============================ */
 const $ = (s, r = document) => r.querySelector(s);
@@ -148,6 +148,7 @@ const rowsToLancs = (cols, rows) => { const keys = cols.map(c => COLMAP[c] || c)
 const lista = k => (S.data && S.data.config && S.data.config[k] && S.data.config[k].length ? S.data.config[k] : LISTAS_PADRAO[k]);
 
 async function persist() {
+  await KV.set('queue', S.queue);
   await KV.set('state', { apiUrl: S.apiUrl, user: S.user, data: S.data, queue: S.queue, lastSync: S.lastSync });
 }
 
@@ -158,11 +159,16 @@ async function api(action, payload = {}, opts = {}) {
   if (opts.auth !== false && S.user) body.auth = { id: S.user.id, token: S.user.token };
   if (!S.apiUrl) throw Object.assign(new Error('Endereço do servidor não configurado'), { config: true });
   let r, j;
+  // sinal fraco: desiste depois de um tempo, para a fila não ficar presa (o reenvio não duplica nada)
+  const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+  const limite = setTimeout(() => ctl && ctl.abort(), action === 'bootstrap' || action === 'lancamentos' ? 60000 : 30000);
   try {
-    r = await fetch(S.apiUrl, { method: 'POST', body: JSON.stringify(body), headers: { 'Content-Type': 'text/plain;charset=utf-8' }, redirect: 'follow' });
+    r = await fetch(S.apiUrl, { method: 'POST', body: JSON.stringify(body), headers: { 'Content-Type': 'text/plain;charset=utf-8' }, redirect: 'follow', signal: ctl ? ctl.signal : undefined });
   } catch (e) {
+    clearTimeout(limite);
     throw Object.assign(new Error('Sem conexão com o servidor'), { network: true });
   }
+  clearTimeout(limite);
   try { j = await r.json(); } catch (e) {
     throw Object.assign(new Error('Resposta inválida do servidor. Confira se o App da Web foi publicado com acesso "Qualquer pessoa".'), { network: true });
   }
@@ -373,16 +379,15 @@ function pontoHtml() {
   if (!j.Chegada) acoes = `<div class="ponto-b">${bt('Chegada', 'Cheguei na loja', true)}</div>`;
   else if (j.Encerramento) acoes = '';
   else if (ab) acoes = `<div class="ponto-b">${bt('Volta', 'Voltei para a loja', true)}</div>`;
-  else if (S.ui.pontoSair) acoes = `<div class="ponto-mot"><span class="muted">Por que você está saindo?</span><div class="opts">${lista('saidas').map(m => `<button type="button" data-act="ponto" data-ev="Saida" data-motivo="${esc(m)}">${esc(m)}</button>`).join('')}</div>
-      <button class="linkbtn" style="justify-self:start" data-act="pontoSair" data-on="0">Cancelar</button></div>`;
-  else acoes = `<div class="ponto-b"><button class="btn" data-act="pontoSair" data-on="1">Sair da loja</button>${bt('Encerramento', 'Encerrar o dia')}</div>`;
+  else acoes = `<div class="ponto-mot"><span class="muted">Sair da loja:</span><div class="ponto-sai">${lista('saidas').map(m => `<button type="button" class="btn" data-act="ponto" data-ev="Saida" data-motivo="${esc(m)}">${esc(m)}</button>`).join('')}</div></div>
+      <div class="ponto-b"><button class="btn${S.confirmEnc ? ' danger' : ''}" data-act="ponto" data-ev="Encerramento">${S.confirmEnc ? 'Toque de novo para encerrar' : 'Encerrar o dia'}</button></div>`;
   const linhas = [];
   if (j.Chegada) linhas.push(['Chegada', j.Chegada]);
   j.Saidas.forEach(s => linhas.push([s.Motivo, s.Saida + (s.Volta ? ' às ' + s.Volta : ' · fora da loja')]));
   if (j.Encerramento) linhas.push(['Encerrou', j.Encerramento]);
   return `<div class="section gutter"><div class="card ponto"><div class="ponto-h">${ICON.clock}<b>Seu ponto hoje</b>${j._error ? '<span class="pill bad">Não aceito</span>' : j._pending ? '<span class="pill mut">Na fila</span>' : ab ? '<span class="pill warn">Fora da loja</span>' : ''}</div>
     ${j._error ? `<div class="muted">${esc(j._error)}</div>` : ''}
-    ${linhas.length ? `<div class="ponto-l">${linhas.map(([a, b]) => `<span>${esc(a)}</span><b class="num">${esc(b)}</b>`).join('')}</div>` : '<div class="muted">Toque ao entrar na loja. A hora é registrada na hora do toque.</div>'}
+    ${linhas.length ? `<div class="ponto-l">${linhas.map(([a, b]) => `<span>${esc(a)}</span><b class="num">${esc(b)}</b>`).join('')}</div>` : '<div class="muted">Toque ao entrar na loja. Vale a hora do toque, mesmo sem internet.</div>'}
     ${j.Encerramento ? `<div class="muted">Dia encerrado${jornTrab(j) != null ? ' · ' + minToH(jornTrab(j)) + ' na loja' : ''}.</div>` : ''}
     ${acoes}</div></div>`;
 }
@@ -408,6 +413,7 @@ function enqueue(item) {
   item.hora = today() + ' ' + nowHM() + ':00';
   S.queue.push(item);
   S.ver++;
+  KV.set('queue', S.queue);          // grava só a fila, na hora (rápido, não espera o resto dos dados)
   persist();
   sync({ full: false });
 }
@@ -418,7 +424,9 @@ async function sync({ full = true, quiet = true, forcar = false } = {}) {
   if (!online()) { S.syncErr = 'Sem internet'; updateChrome(); return; }
   S.syncing = true; updateChrome();
   try {
-    for (const item of S.queue.slice()) {
+    // o ponto vai primeiro, na ordem em que foi marcado
+    const fila = S.queue.filter(q => q.type === 'ponto').concat(S.queue.filter(q => q.type !== 'ponto'));
+    for (const item of fila) {
       if ((item.error && !item.retry) || (item.uid && item.uid !== S.user.id)) continue;
       try {
         await pushItem(item);
@@ -701,7 +709,7 @@ VIEWS.inicio = () => {
   const erros = S.queue.filter(q => q.error).length;
   let corpo;
   if (!loja) {
-    corpo = `<div class="section gutter"><div class="alert warn">${isMaster() ? 'Escolha a loja que será auditada em ' + mesNome(mes) + ' para liberar os lançamentos.' : 'O master ainda não escolheu a loja auditada em ' + mesNome(mes) + '. Fale com ele para liberar os lançamentos.'}
+    corpo = `${isMaster() ? '' : pontoHtml()}<div class="section gutter"><div class="alert warn">${isMaster() ? 'Escolha a loja que será auditada em ' + mesNome(mes) + ' para liberar os lançamentos.' : 'O master ainda não escolheu a loja auditada em ' + mesNome(mes) + '. Fale com ele para liberar os lançamentos.'}
       ${isMaster() ? `<button data-act="lojaMesForm" data-mes="${mes}">Escolher a loja do mês</button>` : ''}</div></div>`;
   } else {
     const dia = doDia(hoje, loja.IdLoja), r = resumo(dia), dc = declDia(hoje, loja.IdLoja);
@@ -1602,13 +1610,20 @@ const ACOES = {
   },
   pontoSair: d => { S.ui.pontoSair = d.on === '1'; render(); },
   ponto: d => {
-    if (d.ev === 'Encerramento' && S.confirmEnc !== true) { S.confirmEnc = true; toast('Toque em Encerrar o dia de novo para confirmar. Depois disso só o master corrige.'); setTimeout(() => { S.confirmEnc = false; }, 5000); return; }
-    S.confirmEnc = false; S.ui.pontoSair = false;
-    const ponto = { Evento: d.ev, Hora: today() + ' ' + nowHM() + ':' + pad(new Date().getSeconds()) };
+    // a hora é lida no instante do toque, antes de qualquer outra coisa
+    const agora = new Date(), hora = ymdOf(agora) + ' ' + pad(agora.getHours()) + ':' + pad(agora.getMinutes()) + ':' + pad(agora.getSeconds());
+    if (d.ev === 'Encerramento' && !S.confirmEnc) {
+      S.confirmEnc = true; render();
+      clearTimeout(S.confirmEncT); S.confirmEncT = setTimeout(() => { S.confirmEnc = false; if (cur().v === 'inicio') render(); }, 5000);
+      return;
+    }
+    S.confirmEnc = false; clearTimeout(S.confirmEncT);
+    const ponto = { Evento: d.ev, Hora: hora };
     if (d.ev === 'Saida') { ponto.Id = uid(); ponto.Motivo = d.motivo; }
+    try { navigator.vibrate && navigator.vibrate(40); } catch (e) { /* sem vibração */ }
     enqueue({ type: 'ponto', ponto });
-    toast(JEV_NOME[d.ev] + (d.motivo ? ' (' + d.motivo + ')' : '') + ': ' + nowHM() + '.');
     render();
+    toast(JEV_NOME[d.ev] + (d.motivo ? ' (' + d.motivo + ')' : '') + ': ' + hora.slice(11, 16) + (online() ? '' : '. Sem internet: fica guardado e é enviado depois.'));
   },
   declForm: d => go('declForm', { dia: d.dia }),
   saveDecl: d => {
@@ -1765,13 +1780,14 @@ setInterval(() => { if (S.user && document.visibilityState === 'visible' && Date
 (async function start() {
   aplicarTema(temaAtual());
   setTimeout(() => { const sp = document.getElementById('splash'); if (sp) { sp.classList.add('out'); setTimeout(() => sp.remove(), 450); } }, 350);
-  if ('serviceWorker' in navigator && location.protocol === 'https:') {
+  if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
     try { navigator.serviceWorker.register('sw.js'); } catch (e) { /* sem modo offline */ }
   }
   let st = null;
   try { st = await KV.get('state'); } catch (e) { /* vazio */ }
   checkUpdate();
   if (st) { S.apiUrl = st.apiUrl || ''; S.user = st.user || null; S.data = st.data || null; S.queue = st.queue || []; S.lastSync = st.lastSync || 0; }
+  try { const q = await KV.get('queue'); if (Array.isArray(q)) S.queue = q; } catch (e) { /* usa a fila do estado */ }
   const urlAntes = S.apiUrl;
   if (CFG.apiUrl) S.apiUrl = CFG.apiUrl;
   if (urlAntes && S.apiUrl && urlAntes !== S.apiUrl) {
