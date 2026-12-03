@@ -3,8 +3,8 @@
 'use strict';
 
 const CFG = window.APP_CONFIG || {};
-const APP_VERSION = '1.5.0';
-const MIN_SERVER = '1.5.0';
+const APP_VERSION = '1.6.0';
+const MIN_SERVER = '1.6.0';
 
 /* ============================ Utilidades ============================ */
 const $ = (s, r = document) => r.querySelector(s);
@@ -424,21 +424,26 @@ async function sync({ full = true, quiet = true, forcar = false } = {}) {
   if (!online()) { S.syncErr = 'Sem internet'; updateChrome(); return; }
   S.syncing = true; updateChrome();
   try {
-    // o ponto vai primeiro, na ordem em que foi marcado
-    const fila = S.queue.filter(q => q.type === 'ponto').concat(S.queue.filter(q => q.type !== 'ponto'));
-    for (const item of fila) {
-      if ((item.error && !item.retry) || (item.uid && item.uid !== S.user.id)) continue;
-      try {
-        await pushItem(item);
-        S.queue = S.queue.filter(q => q.qid !== item.qid);
-        S.ver++;
-      } catch (e) {
-        if (e.auth) throw e;
-        if (e.server) { item.error = e.message; item.retry = false; S.ver++; if (!quiet) toast(e.message); }
-        else throw e;
-      }
+    // o ponto vai primeiro, na ordem em que foi marcado; tudo em lotes (uma chamada para vários itens)
+    const enviaveis = S.queue.filter(q => !(q.uid && q.uid !== S.user.id) && !q.trocaPlanilha);
+    const fila = enviaveis.filter(q => q.type === 'ponto').concat(enviaveis.filter(q => q.type !== 'ponto'));
+    let recusados = 0;
+    for (let i = 0; i < fila.length; i += LOTE) {
+      const lote = fila.slice(i, i + LOTE);
+      if (fila.length > LOTE) { S.enviando = Math.min(i + LOTE, fila.length) + ' de ' + fila.length; toast('Enviando ' + S.enviando + '…'); }
+      const r = await api('enviarLote', { itens: lote.map(q => ({ qid: q.qid, type: q.type, lanc: q.lanc, ponto: q.ponto, decl: q.decl, solic: q.solic })) });
+      (r.resultados || []).forEach(x => {
+        const item = lote.find(q => q.qid === x.qid);
+        if (!item) return;
+        if (x.ok) aplicarEnvio(item, x);
+        else recusados++;                 // o servidor guardou na aba Recusados: o master revisa
+        S.queue = S.queue.filter(q => q.qid !== x.qid);
+      });
+      S.ver++;
+      await persist();
     }
-    await persist();
+    S.enviando = '';
+    if (recusados) toast(recusados + ' item(ns) não foram aceitos pela planilha e foram para o master revisar.');
     if (full) {
       const b = await api('bootstrap', forcar || !S.data || !S.data.rev ? { forcar: true } : { rev: S.data.rev });
       if (!b.semMudanca) applyBootstrap(b);
@@ -457,20 +462,12 @@ async function sync({ full = true, quiet = true, forcar = false } = {}) {
   }
 }
 
-async function pushItem(item) {
-  if (item.type === 'lanc') {
-    const r = await api('salvarLancamento', { lanc: item.lanc });
-    if (r.row) guardarLanc(rowsToLancs(r.cols, [r.row])[0]);
-  } else if (item.type === 'solic') {
-    const r = await api('solicitar', { solic: item.solic });
-    if (r.solicitacao) guardarSolic(r.solicitacao);
-  } else if (item.type === 'decl') {
-    const r = await api('salvarDeclarado', { decl: item.decl });
-    if (S.data && r.declarados) { S.data.declarados = r.declarados; S.ver++; }
-  } else if (item.type === 'ponto') {
-    const r = await api('marcarPonto', { ponto: item.ponto });
-    if (r.jornada) guardarJorn(r.jornada);
-  }
+const LOTE = 60;   // itens por chamada ao servidor
+function aplicarEnvio(item, r) {
+  if (item.type === 'lanc' && r.row) guardarLanc(rowsToLancs(r.cols, [r.row])[0]);
+  else if (item.type === 'solic' && r.solicitacao) guardarSolic(r.solicitacao);
+  else if (item.type === 'decl' && S.data && r.declarados) { S.data.declarados = r.declarados; S.ver++; }
+  else if (item.type === 'ponto' && r.jornada) guardarJorn(r.jornada);
 }
 function guardarJorn(j) {
   if (!S.data) return;
@@ -901,7 +898,7 @@ VIEWS.lanc = p => {
     html: topbar({ title: l.cat, sub: l.loja, backBtn: true }) + `<main class="wrap">
       <div class="big-value gutter">${l.cat === 'Venda' ? `<span class="v num">${money(l.valor)}</span>` : `<span class="v" style="font-size:26px">${esc(lancTitulo(l))}</span>`}
         <span>${l.cat === 'Venda' && l.tipo === SD ? '<span class="pill warn">Sem documento</span>' : ''}</span></div>
-      ${l._error ? `<div class="section gutter"><div class="alert bad">A planilha não aceitou: ${esc(l._error)}<span><button data-act="retry" data-qid="${l._qid}">Tentar de novo</button> &nbsp; <button data-act="descartar" data-qid="${l._qid}">Descartar</button></span></div></div>`
+      ${l._error ? `<div class="section gutter"><div class="alert bad">A planilha não aceitou: ${esc(l._error)}<span><button data-act="retry" data-qid="${l._qid}">Tentar de novo</button></span></div></div>`
         : l._pending ? '<div class="section gutter"><div class="alert warn">Aguardando envio para a planilha.</div></div>' : ''}
       ${sp ? `<div class="section gutter"><div class="alert warn">Há um pedido de ${sp.Tipo.toLowerCase()} aguardando o master${sp.Proposto ? ': ' + esc(sp.Proposto) : ''}.${isMaster() && !sp._pending ? `<button data-solic="${esc(sp.id_solicitacao)}">Abrir o pedido</button>` : ''}</div></div>` : ''}
       <dl class="dl" style="margin-top:14px">${linhas.map(([a, b]) => `<dt>${a}</dt><dd>${esc(b)}</dd>`).join('')}</dl>
@@ -1240,6 +1237,7 @@ VIEWS.painel = () => {
         <button class="cal-nav" data-act="pMes" data-mes="${addMonth(mes, 1)}" aria-label="Próximo mês" ${mes >= hoje.slice(0, 7) ? 'disabled style="opacity:.3"' : ''}>${ICON.right}</button></div></div>
       ${ljs.length ? `<div class="chips gutter" style="padding-top:4px">${ljs.map(l => `<button class="chip" data-plj="${esc(l.IdLoja)}" aria-pressed="${l.IdLoja === idLoja}">${esc(l.NomeFantasia)}</button>`).join('')}</div>` : ''}
       ${pend ? `<div class="section gutter"><div class="alert warn">${pend} pedido(s) dos auditores aguardando você.<button data-act="verPedidos">Ver pedidos</button></div></div>` : ''}
+      ${(S.data.recusados || []).length ? `<div class="section gutter"><div class="alert bad">${S.data.recusados.length} envio(s) não aceitos pela planilha aguardando você.<button data-act="recusados">Revisar</button></div></div>` : ''}
       ${!lm && mes >= hoje.slice(0, 7) ? `<div class="section gutter"><div class="alert warn">Nenhuma loja escolhida para ${mesNome(mes)}.<button data-act="lojaMesForm" data-mes="${mes}">Escolher a loja do mês</button></div></div>` : ''}
       <div class="section gutter"><div class="seg">${[['resumo', 'Vendas'], ['lojista', 'Lojista'], ['ponto', 'Ponto'], ['clientes', 'Clientes']].map(([k, t]) => `<button data-paba="${k}" aria-pressed="${aba === k}">${t}</button>`).join('')}</div></div>
       ${S.loadingMes === mes ? carregando() : corpo}
@@ -1316,6 +1314,40 @@ VIEWS.jornForm = p => {
   };
 };
 
+/* ---------- Envios que a planilha não aceitou (master) ---------- */
+VIEWS.recusados = () => {
+  const ls = ((S.data && S.data.recusados) || []).slice().reverse();
+  return {
+    html: topbar({ title: 'Envios não aceitos', backBtn: true }) + `<main class="wrap">
+      <p class="note">O que a planilha recusou da fila de um aparelho fica aqui, e não some. <b>Lançar mesmo assim</b> grava o item em nome de quem fez, com as suas permissões de master. <b>Arquivar</b> tira da lista (fica guardado na aba Recusados).</p>
+      ${ls.length ? `<div class="list">${ls.map(x => `<div class="row" style="align-items:start"><div><div class="t">${esc(x.Resumo)}</div>
+          <div class="s">${esc(x.Auditor)} · feito em ${esc(x.HoraDoItem.length > 10 ? dtBR(x.HoraDoItem) : dBR(x.HoraDoItem))} · recebido em ${esc(dtBR(x.Recebido))}</div>
+          <div class="s" style="color:var(--bad)">${esc(x.Motivo)}</div>
+          <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap"><button class="btn primary" style="min-height:40px;padding:8px 14px;font-size:14.5px" data-act="resolverRec" data-id="${esc(x.Id)}" data-ok="1">Lançar mesmo assim</button>
+            <button class="btn" style="min-height:40px;padding:8px 14px;font-size:14.5px" data-act="resolverRec" data-id="${esc(x.Id)}" data-ok="0">Arquivar</button></div></div></div>`).join('')}</div>`
+        : vazio('Nenhum envio recusado.', ICON.note)}
+      <div id="recErr" class="gutter"></div></main>`
+  };
+};
+async function resolverRecusado(id, aceitar) {
+  if (!online()) return toast('Precisa de internet.');
+  if (!aceitar && S.confirmArq !== id) { S.confirmArq = id; toast('Toque em Arquivar de novo para confirmar.'); setTimeout(() => { S.confirmArq = ''; }, 5000); return; }
+  $$('[data-act="resolverRec"]').forEach(b => { b.disabled = true; });
+  try {
+    const r = await api('resolverRecusado', { id, aceitar });
+    S.data.recusados = r.recusados || [];
+    if (r.row) guardarLanc(rowsToLancs(r.cols, [r.row])[0]);
+    if (r.jornada) guardarJorn(r.jornada);
+    if (r.declarados) S.data.declarados = r.declarados;
+    if (r.solicitacao) guardarSolic(r.solicitacao);
+    S.ver++; await persist();
+    toast(aceitar ? 'Lançado.' : 'Arquivado.'); render();
+  } catch (e) {
+    $$('[data-act="resolverRec"]').forEach(b => { b.disabled = false; });
+    const box = $('#recErr'); if (box) box.innerHTML = `<div class="alert bad">${esc(e.message)}</div>`;
+  }
+}
+
 /* ---------- Excel ---------- */
 function loadScript(src) { return new Promise((res, rej) => { const s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = () => rej(new Error('Não foi possível carregar o gerador de Excel')); document.head.appendChild(s); }); }
 async function baixarExcel(mes, idLoja) {
@@ -1364,7 +1396,7 @@ VIEWS.conta = () => {
       : q.type === 'ponto' ? 'Ponto: ' + JEV_NOME[q.ponto.Evento] + (q.ponto.Motivo ? ' (' + q.ponto.Motivo + ')' : '') + ' · ' + dtBR(q.ponto.Hora)
       : 'Pedido de ' + q.solic.Tipo.toLowerCase();
     return `<div class="row"><div><div class="t">${esc(t)}</div><div class="s">${q.error ? '<span class="pill bad">Não aceito</span> ' + esc(q.error) : 'Aguardando envio'}</div></div>
-      <div class="v" style="display:grid;gap:6px">${q.error ? `<button class="quick" data-act="retry" data-qid="${q.qid}">Tentar de novo</button>` : ''}<button class="quick" style="color:var(--bad)" data-act="descartar" data-qid="${q.qid}">Descartar</button></div></div>`;
+      <div class="v" style="display:grid;gap:6px">${q.error ? `<button class="quick" data-act="retry" data-qid="${q.qid}">Tentar de novo</button>` : ''}${isMaster() && q.trocaPlanilha ? `<button class="quick" style="color:var(--bad)" data-act="descartar" data-qid="${q.qid}">Descartar</button>` : ''}</div></div>`;
   };
   const menu = (act, t, s) => `<button class="menu" data-act="${act}"><span>${t}<small>${s}</small></span>${ICON.right}</button>`;
   const lm = lojaDoMes(today().slice(0, 7));
@@ -1373,10 +1405,11 @@ VIEWS.conta = () => {
       <div class="section gutter"><div class="card" style="padding:14px;display:flex;gap:12px;align-items:center"><div style="flex:1;min-width:0"><b style="font-size:17px">${esc(u.nome)}</b><div class="muted">${u.perfil === 'Master' ? 'Master' : 'Auditor'}</div>
         <div style="margin-top:10px">${fotoBloco(eu())}</div></div></div></div>
       ${fila.length ? `<div class="section"><h2 class="h2 gutter">Ainda não enviados (${fila.length})</h2><div class="list">${fila.map(itemFila).join('')}</div>
-        <p class="note">${online() ? 'O envio é automático. ' : 'Sem internet: o envio acontece quando a conexão voltar. '}Só descarte se o lançamento não for real.</p></div>` : ''}
+        <p class="note">${online() ? 'O envio é automático. ' : 'Sem internet: o envio acontece quando a conexão voltar. '}Nada é apagado: o que a planilha não aceitar vai para o master revisar.</p></div>` : ''}
       ${isMaster() ? `<div class="section"><h2 class="h2 gutter">Administração</h2><div class="list">
         ${menu('lojaMes', 'Loja do mês', lm ? 'Em ' + MESES[new Date().getMonth()] + ': ' + esc(lm.NomeFantasia) : 'Nenhuma loja escolhida para este mês')}
         ${menu('lojas', 'Lojas', lojas().length + ' cadastradas')}
+        ${menu('recusados', 'Envios não aceitos' + ((S.data && S.data.recusados || []).length ? ' (' + S.data.recusados.length + ')' : ''), 'O que a planilha recusou da fila dos aparelhos')}
         ${menu('auditores', 'Auditores e senhas', 'Cadastrar, trocar senha, desconectar aparelhos')}
         ${menu('listas', 'Listas do formulário', 'Formas de pagamento, motivos, faixas etárias')}
         ${menu('historico', 'Histórico', 'Alterações e acessos')}</div></div>` : ''}
@@ -1660,12 +1693,16 @@ const ACOES = {
   excluir: d => go('excluir', { id: d.id }),
   confExcluir: d => confExcluir(d.id),
   resolver: d => resolver(d.id, d.ok === '1'),
-  retry: d => { const q = S.queue.find(x => x.qid === d.qid); if (q) { q.retry = true; q.error = ''; } sync({ full: false, quiet: false }); },
+  retry: d => { const q = S.queue.find(x => x.qid === d.qid); if (q) { q.retry = true; q.error = ''; q.trocaPlanilha = false; } sync({ full: false, quiet: false }); },
   descartar: d => {
+    const alvo = S.queue.find(q => q.qid === d.qid);
+    if (!isMaster() || !alvo || !alvo.trocaPlanilha) return;       // o auditor não descarta nada
     if (S.confirmDescartar !== d.qid) { S.confirmDescartar = d.qid; toast('Toque em Descartar de novo para apagar este item sem enviar.'); setTimeout(() => { S.confirmDescartar = ''; }, 5000); return; }
     S.queue = S.queue.filter(q => q.qid !== d.qid); S.ver++; persist(); toast('Item descartado.');
     if (cur().v === 'lanc') back(); else render();
   },
+  recusados: () => go('recusados'),
+  resolverRec: d => resolverRecusado(d.id, d.ok === '1'),
   logout: () => logout(false),
   install: () => { if (S.installEvt) { S.installEvt.prompt(); S.installEvt = null; } },
   setupGo: () => {
@@ -1793,7 +1830,7 @@ setInterval(() => { if (S.user && document.visibilityState === 'visible' && Date
   if (urlAntes && S.apiUrl && urlAntes !== S.apiUrl) {
     // o app passou a usar outra planilha: pede login de novo e não reenvia a fila sozinho
     S.user = null; S.data = null; S.lastSync = 0;
-    S.queue.forEach(q => { q.error = 'Feito antes da troca de planilha. Envie só se for um lançamento real; senão, descarte.'; q.retry = false; });
+    S.queue.forEach(q => { q.error = 'Feito antes da troca de planilha. O master decide se envia ou descarta.'; q.retry = false; q.trocaPlanilha = true; });
     await KV.set('auditores', null); await persist();
   }
   rebuildFromData();
