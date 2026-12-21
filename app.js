@@ -3,8 +3,8 @@
 'use strict';
 
 const CFG = window.APP_CONFIG || {};
-const APP_VERSION = '1.6.0';
-const MIN_SERVER = '1.6.0';
+const APP_VERSION = '1.7.0';
+const MIN_SERVER = '1.7.0';
 
 /* ============================ Utilidades ============================ */
 const $ = (s, r = document) => r.querySelector(s);
@@ -303,8 +303,10 @@ function merged() {
 const doDia = (dia, idLoja) => merged().list.filter(l => l.data === dia && (!idLoja || l.idLoja === idLoja));
 const doMes = (mes, idLoja) => merged().list.filter(l => l.data.startsWith(mes) && (!idLoja || l.idLoja === idLoja));
 
+/* Aprovações em andamento: o master toca em Aprovar/Recusar, a tela fecha e o servidor grava em segundo plano, uma de cada vez */
+const APROV = new Map();   // id -> { aprovar, resposta, estado: 'fila' | 'gravando' | 'erro', erro }
 function solicAll() {
-  const base = (S.data && S.data.solicitacoes) || [];
+  const base = ((S.data && S.data.solicitacoes) || []).map(x => { const a = APROV.get(x.id_solicitacao); return a && x.Status === 'Pendente' ? Object.assign({}, x, { _aprov: a }) : x; });
   const pend = S.queue.filter(q => q.type === 'solic').map(q => Object.assign({ Atual: '', Proposto: '(aguardando envio)' }, q.solic, { Solicitante: S.user && S.user.nome, Status: 'Pendente', DataPedido: q.hora, _pending: true, _error: q.error || '', _qid: q.qid }));
   return base.concat(pend);
 }
@@ -553,11 +555,24 @@ async function checkUpdate() {
   } catch (e) { /* sem internet */ }
 }
 async function doUpdate() {
+  // Nunca apaga a cópia guardada antes de a nova estar completa: se a internet cair no meio, o app continua abrindo.
+  if (!online()) return toast('Precisa de internet para atualizar.');
   toast('Atualizando o app…');
+  let pronto = false;
   try {
-    if ('serviceWorker' in navigator) { const regs = await navigator.serviceWorker.getRegistrations(); await Promise.all(regs.map(r => r.update().catch(() => {}))); }
-    if (window.caches) { const ks = await caches.keys(); await Promise.all(ks.map(k => caches.delete(k))); }
-  } catch (e) { /* segue */ }
+    const reg = 'serviceWorker' in navigator && await navigator.serviceWorker.getRegistration();
+    if (reg) {
+      await reg.update();
+      const novo = reg.installing || reg.waiting;
+      if (novo) pronto = await new Promise(ok => {
+        const t = setTimeout(() => ok(false), 45000);
+        const ver = () => { if (novo.state === 'activated') { clearTimeout(t); ok(true); } else if (novo.state === 'redundant') { clearTimeout(t); ok(false); } };
+        novo.addEventListener('statechange', ver); ver();
+      });
+      else pronto = true;                       // nada novo no service worker: só recarrega
+    } else pronto = true;
+  } catch (e) { pronto = false; }
+  if (!pronto) return toast('Não foi possível baixar a atualização agora. O app continua funcionando; tente de novo com internet melhor.');
   location.reload();
 }
 
@@ -623,7 +638,7 @@ function topbar({ title, sub = '', backBtn = false, actions = '' }) {
     </div></div></header>`;
 }
 function navbar(active) {
-  const pendM = isMaster() ? solicAll().filter(s => s.Status === 'Pendente').length : 0;
+  const pendM = isMaster() ? solicAll().filter(s => s.Status === 'Pendente' && !(s._aprov && s._aprov.estado !== 'erro')).length : 0;
   const it = [['inicio', 'Lançar', ICON.plus], ['cal', 'Calendário', ICON.cal], ['lista', 'Lançamentos', ICON.list]].concat(isMaster() ? [['painel', 'Painel', ICON.chart]] : []).concat([['conta', S.user ? S.user.nome.split(' ')[0] : 'Conta', ICON.user]]);
   return `<nav class="nav" style="grid-template-columns:repeat(${it.length},1fr)">${it.map(([k, l, i]) => `<button data-tab="${k}" ${active === k ? 'aria-current="page"' : ''}>${i}<span>${l}</span>${k === 'lista' && pendM ? `<b class="nbadge" aria-label="${pendM} pedidos pendentes">${pendM}</b>` : ''}</button>`).join('')}</nav>`;
 }
@@ -996,13 +1011,14 @@ VIEWS.cal = () => {
 
 /* ---------- Lançamentos (lista do dia) e pedidos ---------- */
 function solicPill(s) {
+  if (s._aprov) return s._aprov.estado === 'erro' ? '<span class="pill bad">Não gravou</span>' : `<span class="pill mut">${s._aprov.aprovar ? 'Aprovando…' : 'Recusando…'}</span>`;
   return s._error ? '<span class="pill bad">Não aceito</span>' : s._pending ? '<span class="pill mut">Na fila</span>' : s.Status === 'Pendente' ? '<span class="pill warn">Pendente</span>' : s.Status === 'Aprovada' ? '<span class="pill ok">Aprovado</span>' : '<span class="pill bad">Recusado</span>';
 }
 VIEWS.lista = p => {
   const sub = !!p.dia;                       // aberta a partir do calendário: dia (e hora) fixos
   const head = topbar({ title: sub ? dBR(p.dia) + (p.hora != null ? ' · ' + pad(p.hora) + 'h' : '') : 'Lançamentos', sub: sub ? (lojaById(p.loja) || {}).NomeFantasia || '' : '', backBtn: sub });
   if (!S.data) return { html: head + '<main class="wrap">' + carregando() + '</main>' + (sub ? '' : navbar('lista')) };
-  const pend = solicAll().filter(s => s.Status === 'Pendente').length;
+  const pend = solicAll().filter(s => s.Status === 'Pendente' && !(s._aprov && s._aprov.estado !== 'erro')).length;
   if (!sub && S.ui.listaAba === 'ped') {
     const ss = solicAll().slice().sort((a, b) => (a.DataPedido < b.DataPedido ? 1 : -1));
     return {
@@ -1060,11 +1076,14 @@ VIEWS.solic = p => {
   const s = solicAll().find(x => x.id_solicitacao === p.id);
   if (!s) return { html: topbar({ title: 'Pedido', backBtn: true }) + '<main class="wrap">' + vazio('Pedido não encontrado.') + '</main>' };
   const l = merged().byId.get(s.LancamentoId);
-  const pode = isMaster() && s.Status === 'Pendente';
+  const ap = s._aprov, andando = ap && ap.estado !== 'erro';
+  const pode = isMaster() && s.Status === 'Pendente' && !andando;
   return {
     form: pode,
     html: topbar({ title: 'Pedido de ' + s.Tipo.toLowerCase(), sub: s.Loja, backBtn: true }) + `<main class="wrap${pode ? ' form-main' : ''}">
       <div class="section gutter">${solicPill(s)}</div>
+      ${andando ? `<div class="section gutter"><div class="alert warn">${ap.aprovar ? 'Aprovando' : 'Recusando'}: a planilha está gravando. Você pode voltar e seguir para o próximo pedido.</div></div>` : ''}
+      ${ap && ap.estado === 'erro' ? `<div class="section gutter"><div class="alert bad">Não foi possível ${ap.aprovar ? 'aprovar' : 'recusar'}: ${esc(ap.erro)}. O pedido continua pendente; tente de novo.</div></div>` : ''}
       <dl class="dl"><dt>Pedido por</dt><dd>${esc(s.Solicitante)} em ${esc(dtBR(s.DataPedido))}</dd>
         ${s.Tipo === 'Inclusão' ? `<dt>Pedido</dt><dd>Lançar em outro dia ou horário</dd><dt>Lançamento pedido</dt><dd>${esc(s.Proposto)}</dd>` : `<dt>Lançamento</dt><dd>${esc(s.Atual)}</dd>
         ${s.Tipo === 'Alteração' ? `<dt>Mudança pedida</dt><dd>${esc(s.Proposto).replace(/; /g, '<br>')}</dd>` : '<dt>Pedido</dt><dd>Apagar o lançamento</dd>'}`}
@@ -1075,17 +1094,42 @@ VIEWS.solic = p => {
     </main>${pode ? `<div class="formbar"><button class="btn danger" data-act="resolver" data-id="${esc(s.id_solicitacao)}" data-ok="0">Recusar</button><button class="btn primary" data-act="resolver" data-id="${esc(s.id_solicitacao)}" data-ok="1">Aprovar</button></div>` : ''}`
   };
 };
-async function resolver(id, aprovar) {
-  const bts = $$('[data-act="resolver"]'); bts.forEach(b => { b.disabled = true; });
+function resolver(id, aprovar) {
+  if (!online()) { const box = $('#sErr'); if (box) box.innerHTML = '<div class="alert bad">Sem internet. Aprovar e recusar precisam de conexão.</div>'; return; }
+  const resposta = (($('#sResp') || {}).value || '').trim();
+  APROV.set(id, { aprovar, resposta, estado: 'fila', erro: '' });
+  S.ver++;
+  back();                                   // a tela fecha na hora
+  toast(aprovar ? 'Aprovando… pode seguir para o próximo pedido.' : 'Recusando…');
+  rodarAprovacoes();
+}
+let aprovRodando = false;
+async function rodarAprovacoes() {
+  if (aprovRodando) return;
+  aprovRodando = true;
   try {
-    const r = await api('resolverSolicitacao', { id, aprovar, resposta: ($('#sResp').value || '').trim() });
-    if (r.excluido) removerLanc(r.excluido);
-    if (r.row) guardarLanc(rowsToLancs(r.cols, [r.row])[0]);
-    if (r.solicitacao) guardarSolic(r.solicitacao);
-    await persist();
-    toast(aprovar ? 'Pedido aprovado.' : 'Pedido recusado.');
-    back();
-  } catch (e) { $('#sErr').innerHTML = `<div class="alert bad">${esc(e.message)}</div>`; bts.forEach(b => { b.disabled = false; }); }
+    for (;;) {
+      const prox = Array.from(APROV.entries()).find(([, a]) => a.estado === 'fila');
+      if (!prox) break;
+      const [id, a] = prox;
+      a.estado = 'gravando';
+      try {
+        const r = await api('resolverSolicitacao', { id, aprovar: a.aprovar, resposta: a.resposta });
+        if (r.excluido) removerLanc(r.excluido);
+        if (r.row) guardarLanc(rowsToLancs(r.cols, [r.row])[0]);
+        if (r.solicitacao) guardarSolic(r.solicitacao);
+        APROV.delete(id);
+        await persist();
+        toast(a.aprovar ? 'Pedido aprovado.' : 'Pedido recusado.');
+      } catch (e) {
+        if (e.auth) { APROV.clear(); throw e; }
+        if (/já foi (aprovado|recusado)/.test(e.message)) { APROV.delete(id); sync({ full: true, forcar: true }); }
+        else { a.estado = 'erro'; a.erro = e.message; toast('Um pedido não foi gravado: ' + e.message); }
+      }
+      S.ver++;
+      if (!(current && current.form)) render();
+    }
+  } finally { aprovRodando = false; }
 }
 
 /* ---------- Painel (master) ---------- */
@@ -1164,7 +1208,7 @@ VIEWS.painel = () => {
   const lst = doMes(mes, idLoja), r = resumo(lst), loja = lojaById(idLoja);
   const lm = lojaMesItem(mes);
   const decl = lm && lm.IdLoja === idLoja && lm.Declarado !== '' ? +lm.Declarado : null;
-  const pend = solicAll().filter(s => s.Status === 'Pendente').length;
+  const pend = solicAll().filter(s => s.Status === 'Pendente' && !(s._aprov && s._aprov.estado !== 'erro')).length;
   const aba = S.ui.pAba || 'resumo';
   const bloco = (tit, corpo, extra = '') => corpo ? `<div class="section"><h2 class="h2 gutter">${tit}${extra}</h2><div class="list">${corpo}</div></div>` : '';
   const nota = t => `<p class="note">${t}</p>`;
@@ -1819,6 +1863,8 @@ setInterval(() => { if (S.user && document.visibilityState === 'visible' && Date
   setTimeout(() => { const sp = document.getElementById('splash'); if (sp) { sp.classList.add('out'); setTimeout(() => sp.remove(), 450); } }, 350);
   if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
     try { navigator.serviceWorker.register('sw.js'); } catch (e) { /* sem modo offline */ }
+    // pede ao celular para não apagar os dados do app quando faltar espaço
+    try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch (e) { /* opcional */ }
   }
   let st = null;
   try { st = await KV.get('state'); } catch (e) { /* vazio */ }
