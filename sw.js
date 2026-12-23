@@ -1,8 +1,8 @@
 /* Service worker: guarda o app no aparelho para abrir sem internet.
    O app abre SEMPRE da cópia guardada (na hora, com ou sem internet, com sinal bom ou ruim).
    A cópia é atualizada em segundo plano quando há internet; versão nova chega pelo aviso "Nova versão". */
-const CACHE = 'auditoria-loja-v1.7.0';
-const SHELL = ['./', 'index.html', 'app.js', 'config.js', 'app.webmanifest', 'icons/loja-192.png', 'icons/loja-512.png', 'icons/loja-maskable-512.png', 'icons/shopping-logo.png', 'icons/loja-apple-180.png'];
+const CACHE = 'auditoria-loja-v1.8.0';
+const SHELL = ['./', 'index.html', 'app.js', 'config.js', 'app.webmanifest', 'icons/loja-192.png', 'icons/loja-512.png', 'icons/loja-maskable-512.png', 'icons/shopping-logo.png', 'icons/loja-apple-180.png', 'icons/rel-auditec.png', 'icons/rel-shopping.png'];
 const FONTES = 'https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;700;800&display=swap';
 
 self.addEventListener('install', e => {
